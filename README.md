@@ -62,7 +62,7 @@ This is how the unit this was built on went from the stock firmware to ESPHome w
 
 **If the web uploader won't take it (UART fallback):** remove the two screws on the bottom and slide out the inner tray to reach six pads: GND, TXD0, RXD0, 3V3, GPIO0, RST. Wire a 3.3 V USB-to-serial adapter: adapter RX → TXD0, adapter TX → RXD0, and GND → GND. Power the board from the adapter's 3.3 V **only**, with no USB-C at the same time. Hold GPIO0 to GND while powering up to enter flash mode, then flash from ESPHome Device Builder or esptool.
 
-**Credits:** the pin map and the starting point came from [ViToni/esphome-geekmagic-smalltv](https://github.com/ViToni/esphome-geekmagic-smalltv) and the Home Assistant community thread [Installing ESPHome on GeekMagic SmallTV Pro](https://community.home-assistant.io/t/installing-esphome-on-geekmagic-smalltv-pro/618029).
+**Credits:** the pin map and the starting point came from [ViToni/esphome-geekmagic-smalltv](https://github.com/ViToni/esphome-geekmagic-smalltv) and the Home Assistant community thread [Installing ESPhome on GEEKMAGIC Smart Weather Clock (smalltv/pro)](https://community.home-assistant.io/t/installing-esphome-on-geekmagic-smalltv-pro/618029).
 
 ## Setup (once ESPHome is on it)
 
