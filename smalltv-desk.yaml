@@ -1,0 +1,647 @@
+esphome:
+  name: smalltv-desk
+  friendly_name: SmallTV Desk
+  on_boot:
+    # After a flash the backlight entity reports "on" but the panel stays dark
+    # until it's toggled. Re-applying brightness ~3 s after boot fixes it.
+    - priority: -100
+      then:
+        - delay: 3s
+        - script.execute: apply_brightness
+
+substitutions:
+  # Material Design Icons used on the pages (see include/mdi_glyphs.yaml).
+  <<: !include include/mdi_glyphs.yaml
+  # Your location, used only for the sun-elevation "is it daylight?" check.
+  # Rounded coordinates are fine. These example values are central Sydney.
+  latitude: "-33.87°"
+  longitude: "151.21°"
+  timezone: Australia/Sydney
+
+esp32:
+  board: esp32dev
+  framework:
+    type: arduino
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "SmallTV Desk Fallback"
+    password: !secret ap_password
+
+captive_portal:
+
+api:
+  on_client_connected:
+    - delay: 2s
+    - script.execute: apply_brightness
+  encryption:
+    key: !secret smalltv_desk__encryption_key
+ota:
+  - platform: esphome
+    password: !secret smalltv_desk__ota_password
+logger:
+  # GPIO3 (UART0 RX) is the display's CS pin, so serial logging must be off.
+  baud_rate: 0
+
+globals:
+  - id: manual_page_hold
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: manual_blank
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+
+time:
+  - platform: sntp
+    id: ha_time
+    timezone: ${timezone}
+    servers:
+      - 0.pool.ntp.org
+      - 1.pool.ntp.org
+      - 2.pool.ntp.org
+
+sun:
+  id: my_sun
+  latitude: ${latitude}
+  longitude: ${longitude}
+
+spi:
+  clk_pin: GPIO18
+  mosi_pin: GPIO23
+
+output:
+  # The backlight is wired active-low.
+  - platform: ledc
+    pin: GPIO25
+    inverted: true
+    id: backlight_output
+
+light:
+  - platform: monochromatic
+    output: backlight_output
+    id: backlight
+    name: "Backlight"
+    restore_mode: ALWAYS_ON
+
+script:
+  - id: apply_brightness
+    mode: restart
+    then:
+      - light.turn_on:
+          id: backlight
+          brightness: !lambda |-
+            if (id(manual_blank)) return 0.0f;
+            auto t = id(ha_time).now();
+            if (!t.is_valid()) return 0.6f;
+            int h = t.hour;
+            if (h < 8) return 0.0f;
+            bool daylight = id(my_sun).elevation() > 3.0;
+            bool lit = daylight || id(room_lit).state;
+            float base;
+            if (id(at_desk).state) base = lit ? 1.0f : 0.60f;
+            else                   base = lit ? 0.35f : 0.10f;
+            if (h >= 21) base *= 0.85f;
+            if (base < 0.03f) base = 0.03f;
+            return base;
+
+  - id: show_ha_page
+    mode: restart
+    then:
+      - lambda: |-
+          auto p = id(ha_page).state;
+          if (p == "clock")          id(my_display).show_page(id(page_clock));
+          else if (p == "energy")    id(my_display).show_page(id(page_energy));
+          else if (p == "break")     id(my_display).show_page(id(page_break));
+          else if (p == "meeting")   id(my_display).show_page(id(page_meeting));
+          else if (p == "fuel")      id(my_display).show_page(id(page_fuel));
+          else if (p == "bins")      id(my_display).show_page(id(page_bins));
+          else if (p == "attention") id(my_display).show_page(id(page_attention));
+      - component.update: my_display
+
+  - id: page_hold_timer
+    mode: restart
+    then:
+      - delay: 2min
+      - lambda: 'id(manual_page_hold) = false;'
+      - script.execute: show_ha_page
+
+interval:
+  - interval: 5min
+    then:
+      - script.execute: apply_brightness
+
+esp32_touch:
+  setup_mode: false
+
+binary_sensor:
+  # Top capacitive button: touch channel 9. Reads ~1630 at rest and ~1270-1300
+  # touched on the unit this was built on; use setup_mode: true to check yours.
+  - platform: esp32_touch
+    name: "Top Button"
+    pin: GPIO32
+    threshold: 1450
+    on_multi_click:
+      # Single tap: next page (holds manual paging for 2 min)
+      - timing:
+          - ON for at most 0.7s
+          - OFF for at least 0.4s
+        then:
+          - lambda: 'id(manual_page_hold) = true;'
+          - display.page.show_next: my_display
+          - component.update: my_display
+          - script.execute: page_hold_timer
+      # Double tap: previous page
+      - timing:
+          - ON for at most 0.5s
+          - OFF for at most 0.4s
+          - ON for at most 0.5s
+          - OFF for at least 0.2s
+        then:
+          - lambda: 'id(manual_page_hold) = true;'
+          - display.page.show_previous: my_display
+          - component.update: my_display
+          - script.execute: page_hold_timer
+      # Press and hold: an action for the current page. These call Home
+      # Assistant, so enable "Allow the device to perform Home Assistant
+      # actions" on the device in HA.
+      - timing:
+          - ON for at least 1.2s
+        then:
+          - if:
+              condition:
+                lambda: 'return id(my_display).get_active_page() == id(page_bins);'
+              then:
+                - homeassistant.action:
+                    action: input_boolean.toggle
+                    data:
+                      entity_id: input_boolean.bins_taken_out
+                - component.update: my_display
+              else:
+                - if:
+                    condition:
+                      lambda: 'return id(my_display).get_active_page() == id(page_break);'
+                    then:
+                      - homeassistant.action:
+                          action: timer.start
+                          data:
+                            entity_id: timer.desk_break_reminder
+                      - component.update: my_display
+                    else:
+                      - if:
+                          condition:
+                            lambda: 'return id(my_display).get_active_page() == id(page_clock);'
+                          then:
+                            - homeassistant.action:
+                                action: light.turn_on
+                                data:
+                                  entity_id: light.office_downlight
+                                  brightness_pct: "100"
+                            - component.update: my_display
+                          else:
+                            - lambda: 'id(manual_blank) = !id(manual_blank);'
+                            - script.execute: apply_brightness
+  - platform: homeassistant
+    id: in_meeting
+    entity_id: binary_sensor.in_work_meeting
+  - platform: homeassistant
+    id: at_desk
+    entity_id: binary_sensor.desk_occupied
+    on_state:
+      then:
+        - script.execute: apply_brightness
+  - platform: homeassistant
+    id: room_lit
+    entity_id: light.office_downlight
+    on_state:
+      then:
+        - script.execute: apply_brightness
+  - platform: homeassistant
+    id: fuel_is_cheap
+    entity_id: binary_sensor.fuel_cheap
+  - platform: homeassistant
+    id: bin_night
+    entity_id: binary_sensor.bin_night_tonight
+  - platform: homeassistant
+    id: bins_out
+    entity_id: input_boolean.bins_taken_out
+
+sensor:
+  - platform: homeassistant
+    id: solar_now
+    entity_id: sensor.solar_production_kw
+  - platform: homeassistant
+    id: solar_remaining
+    entity_id: sensor.solcast_pv_forecast_forecast_remaining_today
+  - platform: homeassistant
+    id: solar_forecast_today
+    entity_id: sensor.solcast_pv_forecast_forecast_today
+  - platform: homeassistant
+    id: house_load
+    entity_id: sensor.house_load
+  - platform: homeassistant
+    id: grid_now
+    entity_id: sensor.grid_power_combined
+  - platform: homeassistant
+    id: cost_today
+    entity_id: sensor.grid_daily_cost
+  - platform: homeassistant
+    id: cost_rate_now
+    entity_id: sensor.grid_cost_rate_now
+  - platform: homeassistant
+    id: fuel_u98
+    entity_id: sensor.cheapest_u98_nearby
+  - platform: homeassistant
+    id: fuel_avg30
+    entity_id: sensor.u98_30d_mean
+  - platform: homeassistant
+    id: break_mins
+    entity_id: sensor.desk_break_minutes_remaining
+  - platform: homeassistant
+    id: meeting_mins
+    entity_id: sensor.next_meeting_minutes
+  - platform: homeassistant
+    id: attention_count
+    entity_id: sensor.attention_count
+  - platform: homeassistant
+    id: outside_temp
+    entity_id: weather.forecast_home
+    attribute: temperature
+  - platform: homeassistant
+    id: office_temp
+    entity_id: sensor.office_desk_temperature
+
+text_sensor:
+  - platform: homeassistant
+    id: bins_tonight
+    entity_id: input_text.bin_night_bins
+  - platform: homeassistant
+    id: meeting_title
+    entity_id: input_text.next_meeting_title
+  - platform: homeassistant
+    id: meeting_start
+    entity_id: input_text.next_meeting_start
+  - platform: homeassistant
+    id: meeting_day
+    entity_id: input_text.next_meeting_day
+  - platform: homeassistant
+    id: meeting_2
+    entity_id: input_text.next_meeting_2_line
+  - platform: homeassistant
+    id: meeting_3
+    entity_id: input_text.next_meeting_3_line
+  - platform: homeassistant
+    id: attn_1
+    entity_id: sensor.attention_line_1
+  - platform: homeassistant
+    id: attn_2
+    entity_id: sensor.attention_line_2
+  - platform: homeassistant
+    id: attn_3
+    entity_id: sensor.attention_line_3
+  - platform: homeassistant
+    id: weather_cond
+    entity_id: weather.forecast_home
+  # Home Assistant picks the page; a manual tap overrides it for 2 minutes.
+  - platform: homeassistant
+    id: ha_page
+    entity_id: input_select.desk_display_page
+    on_value:
+      then:
+        - if:
+            condition:
+              lambda: 'return !id(manual_page_hold);'
+            then:
+              - script.execute: show_ha_page
+
+font:
+  - file: "gfonts://Roboto@700"
+    id: huge_font
+    size: 62
+  - file: "gfonts://Roboto@700"
+    id: big_font
+    size: 44
+  - file: "gfonts://Roboto@700"
+    id: big_font_sm
+    size: 32
+  - file: "gfonts://Roboto@500"
+    id: mid_font
+    size: 22
+  - file: "gfonts://Roboto@500"
+    id: label_font
+    size: 16
+  - file: "gfonts://Roboto"
+    id: small_font
+    size: 14
+  - file:
+      type: web
+      url: "https://github.com/Templarian/MaterialDesign-Webfont/raw/master/fonts/materialdesignicons-webfont.ttf"
+    id: icon_font
+    size: 24
+    glyphs: [
+      "${mdi_clock_outline}",
+      "${mdi_flash}",
+      "${mdi_coffee_outline}",
+      "${mdi_calendar_clock}",
+      "${mdi_gas_station}",
+      "${mdi_trash_can_outline}",
+      "${mdi_alert_circle_outline}",
+      "${mdi_check_circle_outline}",
+      "${mdi_home_thermometer_outline}",
+      "${mdi_weather_sunny}",
+      "${mdi_weather_night}",
+      "${mdi_weather_partly_cloudy}",
+      "${mdi_weather_cloudy}",
+      "${mdi_weather_rainy}",
+      "${mdi_weather_pouring}",
+      "${mdi_weather_lightning}",
+      "${mdi_weather_fog}",
+      "${mdi_weather_snowy}",
+      "${mdi_weather_windy}"
+    ]
+
+color:
+  # True black: anything above 0% shows as grey on this panel.
+  - id: bg
+    red: 0%
+    green: 0%
+    blue: 0%
+  - id: text_bright
+    red: 96%
+    green: 97%
+    blue: 100%
+  - id: text_dim
+    red: 45%
+    green: 48%
+    blue: 55%
+  - id: accent_amber
+    red: 100%
+    green: 68%
+    blue: 12%
+  - id: accent_green
+    red: 25%
+    green: 85%
+    blue: 45%
+  - id: accent_red
+    red: 95%
+    green: 32%
+    blue: 32%
+  - id: accent_blue
+    red: 35%
+    green: 65%
+    blue: 100%
+  - id: accent_violet
+    red: 65%
+    green: 50%
+    blue: 95%
+
+display:
+  - id: my_display
+    platform: st7789v
+    model: Custom
+    height: 240
+    width: 240
+    offset_height: 0
+    offset_width: 0
+    dc_pin: GPIO2
+    cs_pin: GPIO3
+    reset_pin: GPIO4
+    # 0 is upright on this unit; 180 renders upside down.
+    rotation: 0
+    update_interval: 5s
+    # Both needed: the panel stays blank or garbled without SPI mode 3.
+    spi_mode: mode3
+    data_rate: 40000000
+    pages:
+      - id: page_clock
+        lambda: |-
+          it.fill(id(bg));
+          it.filled_rectangle(0, 0, 240, 4, id(accent_blue));
+          it.print(26, 26, id(icon_font), id(accent_blue), TextAlign::CENTER, "${mdi_clock_outline}");
+          it.strftime(120, 84, id(huge_font), id(text_bright), TextAlign::CENTER, "%H:%M", id(ha_time).now());
+          it.strftime(120, 140, id(mid_font), id(text_dim), TextAlign::CENTER, "%A", id(ha_time).now());
+          it.strftime(120, 172, id(mid_font), id(text_bright), TextAlign::CENTER, "%d %B", id(ha_time).now());
+          std::string w = id(weather_cond).state;
+          const char* wi = "${mdi_weather_cloudy}";
+          if (w == "sunny") wi = "${mdi_weather_sunny}";
+          else if (w == "clear-night") wi = "${mdi_weather_night}";
+          else if (w == "partlycloudy") wi = "${mdi_weather_partly_cloudy}";
+          else if (w == "cloudy") wi = "${mdi_weather_cloudy}";
+          else if (w == "rainy" || w == "snowy-rainy" || w == "hail") wi = "${mdi_weather_rainy}";
+          else if (w == "pouring") wi = "${mdi_weather_pouring}";
+          else if (w == "lightning" || w == "lightning-rainy") wi = "${mdi_weather_lightning}";
+          else if (w == "fog") wi = "${mdi_weather_fog}";
+          else if (w == "snowy") wi = "${mdi_weather_snowy}";
+          else if (w == "windy" || w == "windy-variant") wi = "${mdi_weather_windy}";
+          it.print(46, 214, id(icon_font), id(accent_blue), TextAlign::CENTER, wi);
+          it.printf(80, 214, id(mid_font), id(text_bright), TextAlign::CENTER, "%.0f", id(outside_temp).state);
+          it.print(101, 213, id(small_font), id(text_dim), TextAlign::CENTER, "C");
+          it.print(146, 214, id(icon_font), id(accent_blue), TextAlign::CENTER, "${mdi_home_thermometer_outline}");
+          it.printf(180, 214, id(mid_font), id(text_bright), TextAlign::CENTER, "%.0f", id(office_temp).state);
+          it.print(201, 213, id(small_font), id(text_dim), TextAlign::CENTER, "C");
+
+      - id: page_energy
+        lambda: |-
+          it.fill(id(bg));
+          float load = id(house_load).state;
+          float solar_kw = id(solar_now).state;
+          float solar_w = solar_kw * 1000.0f;
+          float g = id(grid_now).state;
+          float covered = (solar_w < load) ? solar_w : load;
+          float share = (load > 50.0f) ? (covered / load) : ((solar_w > 50.0f) ? 1.0f : 0.0f);
+          if (share < 0) share = 0;
+          if (share > 1) share = 1;
+          bool exporting = (g < -50.0f);
+          bool importing = (g > 50.0f);
+          float agrid = exporting ? -g : g;
+          auto acc = id(accent_red);
+          const char* status = "FROM GRID";
+          if (exporting) { acc = id(accent_green); status = "EXPORTING"; }
+          else if (!importing) { acc = id(accent_green); status = "BALANCED"; }
+          else if (share >= 0.6f) { acc = id(accent_amber); }
+          it.filled_rectangle(0, 0, 240, 4, acc);
+          it.print(120, 26, id(label_font), acc, TextAlign::CENTER, "ENERGY");
+          it.print(26, 26, id(icon_font), acc, TextAlign::CENTER, "${mdi_flash}");
+          if (agrid >= 1000.0f) {
+            it.printf(120, 68, id(big_font), id(text_bright), TextAlign::CENTER, "%.1f kW", agrid / 1000.0f);
+          } else {
+            it.printf(120, 68, id(big_font), id(text_bright), TextAlign::CENTER, "%.0f W", agrid);
+          }
+          it.print(120, 100, id(mid_font), acc, TextAlign::CENTER, status);
+          int solar_px = (int)(190 * share);
+          it.filled_rectangle(25, 128, 190, 18, id(accent_red));
+          if (solar_px > 0) it.filled_rectangle(25, 128, solar_px, 18, id(accent_amber));
+          it.rectangle(25, 128, 190, 18, id(text_dim));
+          it.printf(120, 164, id(small_font), id(text_dim), TextAlign::CENTER, "%.1f kW solar   %.0f W house", solar_kw, load);
+          float fc = id(solar_forecast_today).state;
+          float done = fc - id(solar_remaining).state;
+          it.printf(120, 188, id(small_font), id(text_dim), TextAlign::CENTER, "%.1f of %.1f kWh today", done, fc);
+          it.printf(62, 214, id(small_font), acc, TextAlign::CENTER, "$%.2f/h", id(cost_rate_now).state);
+          it.printf(178, 214, id(small_font), id(text_dim), TextAlign::CENTER, "$%.2f today", id(cost_today).state);
+
+      - id: page_break
+        lambda: |-
+          it.fill(id(bg));
+          it.filled_rectangle(0, 0, 240, 4, id(accent_violet));
+          it.print(120, 26, id(label_font), id(accent_violet), TextAlign::CENTER, "NEXT BREAK");
+          it.print(26, 26, id(icon_font), id(accent_violet), TextAlign::CENTER, "${mdi_coffee_outline}");
+          if (id(break_mins).state < 0) {
+            if (id(at_desk).state) {
+              it.print(120, 100, id(mid_font), id(accent_violet), TextAlign::CENTER, "TIME FOR");
+              it.print(120, 132, id(mid_font), id(accent_violet), TextAlign::CENTER, "A BREAK");
+            } else {
+              it.print(120, 118, id(mid_font), id(text_dim), TextAlign::CENTER, "not running");
+            }
+          } else {
+            it.printf(120, 108, id(huge_font), id(text_bright), TextAlign::CENTER, "%.0f", id(break_mins).state);
+            it.print(120, 162, id(mid_font), id(text_dim), TextAlign::CENTER, "minutes");
+          }
+          it.print(120, 212, id(small_font), id(text_dim), TextAlign::CENTER, "hold to reset");
+
+      - id: page_meeting
+        lambda: |-
+          it.fill(id(bg));
+          it.filled_rectangle(0, 0, 240, 4, id(accent_blue));
+          it.print(120, 26, id(label_font), id(accent_blue), TextAlign::CENTER, "NEXT MEETING");
+          it.print(26, 26, id(icon_font), id(accent_blue), TextAlign::CENTER, "${mdi_calendar_clock}");
+          if (id(meeting_mins).state < 0) {
+            it.print(120, 118, id(mid_font), id(text_dim), TextAlign::CENTER, "nothing booked");
+          } else {
+            std::string day = id(meeting_day).state;
+            if (day == "today") {
+              int m = (int) id(meeting_mins).state;
+              if (m >= 90) {
+                it.printf(120, 68, id(big_font), id(text_bright), TextAlign::CENTER, "%dh %02dm", m / 60, m % 60);
+              } else {
+                it.printf(120, 68, id(big_font), id(text_bright), TextAlign::CENTER, "%d min", m);
+              }
+            } else {
+              std::string s = id(meeting_start).state;
+              std::string hhmm = (s.length() >= 16) ? s.substr(11, 5) : "--:--";
+              it.print(120, 62, id(big_font), id(text_bright), TextAlign::CENTER, hhmm.c_str());
+              it.print(120, 92, id(small_font), id(accent_blue), TextAlign::CENTER, day.c_str());
+            }
+            std::string t = id(meeting_title).state;
+            if (t.length() > 26) {
+              size_t cut = t.rfind(' ', 26);
+              if (cut == std::string::npos) cut = 26;
+              std::string rest = t.substr(cut + 1);
+              if (rest.length() > 26) rest = rest.substr(0, 26);
+              it.print(120, 112, id(small_font), id(text_bright), TextAlign::CENTER, t.substr(0, cut).c_str());
+              it.print(120, 132, id(small_font), id(text_bright), TextAlign::CENTER, rest.c_str());
+            } else {
+              it.print(120, 120, id(small_font), id(text_bright), TextAlign::CENTER, t.c_str());
+            }
+            std::string m2 = id(meeting_2).state;
+            std::string m3 = id(meeting_3).state;
+            if (m2 != "none" && m2 != "") {
+              it.filled_rectangle(40, 156, 160, 1, id(text_dim));
+              it.print(120, 178, id(small_font), id(text_dim), TextAlign::CENTER, m2.c_str());
+            }
+            if (m3 != "none" && m3 != "") {
+              it.print(120, 202, id(small_font), id(text_dim), TextAlign::CENTER, m3.c_str());
+            }
+          }
+
+      - id: page_attention
+        lambda: |-
+          it.fill(id(bg));
+          int n = (int) id(attention_count).state;
+          auto acc = n > 0 ? id(accent_red) : id(accent_green);
+          it.filled_rectangle(0, 0, 240, 4, acc);
+          it.print(120, 26, id(label_font), acc, TextAlign::CENTER, "ATTENTION");
+          if (n > 0) {
+            it.print(26, 26, id(icon_font), acc, TextAlign::CENTER, "${mdi_alert_circle_outline}");
+          } else {
+            it.print(26, 26, id(icon_font), acc, TextAlign::CENTER, "${mdi_check_circle_outline}");
+          }
+          if (n <= 0) {
+            it.print(120, 118, id(mid_font), id(text_dim), TextAlign::CENTER, "all clear");
+          } else {
+            it.printf(120, 74, id(big_font), id(text_bright), TextAlign::CENTER, "%d", n);
+            std::string a1 = id(attn_1).state;
+            std::string a2 = id(attn_2).state;
+            std::string a3 = id(attn_3).state;
+            if (a1 != "none" && a1 != "") it.print(120, 134, id(small_font), id(text_bright), TextAlign::CENTER, a1.c_str());
+            if (a2 != "none" && a2 != "") it.print(120, 162, id(small_font), id(text_bright), TextAlign::CENTER, a2.c_str());
+            if (a3 != "none" && a3 != "") it.print(120, 190, id(small_font), id(text_bright), TextAlign::CENTER, a3.c_str());
+          }
+
+      - id: page_fuel
+        lambda: |-
+          it.fill(id(bg));
+          float price_c = id(fuel_u98).state * 100.0f;
+          float avg_c = id(fuel_avg30).state * 100.0f;
+          float delta = price_c - avg_c;
+          auto acc = id(fuel_is_cheap).state ? id(accent_green) : id(accent_red);
+          it.filled_rectangle(0, 0, 240, 4, acc);
+          it.print(120, 26, id(label_font), acc, TextAlign::CENTER, "U98 NEARBY");
+          it.print(26, 26, id(icon_font), acc, TextAlign::CENTER, "${mdi_gas_station}");
+          it.printf(120, 100, id(huge_font), id(text_bright), TextAlign::CENTER, "%.1f", price_c);
+          it.print(120, 146, id(small_font), id(text_dim), TextAlign::CENTER, "cents per litre");
+          if (delta < -0.5f) {
+            it.printf(120, 182, id(mid_font), id(accent_green), TextAlign::CENTER, "%.1fc below avg", -delta);
+          } else if (delta > 0.5f) {
+            it.printf(120, 182, id(mid_font), id(accent_red), TextAlign::CENTER, "%.1fc above avg", delta);
+          } else {
+            it.print(120, 182, id(mid_font), id(text_dim), TextAlign::CENTER, "about average");
+          }
+          it.printf(120, 210, id(small_font), id(text_dim), TextAlign::CENTER, "10-day avg %.1f", avg_c);
+
+      - id: page_bins
+        lambda: |-
+          it.fill(id(bg));
+          auto acc = (id(bin_night).state && !id(bins_out).state) ? id(accent_green) : id(text_dim);
+          it.filled_rectangle(0, 0, 240, 4, acc);
+          it.print(120, 26, id(label_font), acc, TextAlign::CENTER, "BINS");
+          it.print(26, 26, id(icon_font), acc, TextAlign::CENTER, "${mdi_trash_can_outline}");
+          if (!id(bin_night).state) {
+            it.print(120, 118, id(mid_font), id(text_dim), TextAlign::CENTER, "not tonight");
+          } else if (id(bins_out).state) {
+            it.print(120, 118, id(mid_font), id(text_bright), TextAlign::CENTER, "out - done");
+            it.print(120, 212, id(small_font), id(text_dim), TextAlign::CENTER, "hold to undo");
+          } else {
+            // split "A + B (+ C)" into lines, trimming whitespace
+            std::string bins = id(bins_tonight).state;
+            std::vector<std::string> parts;
+            size_t start = 0;
+            while (true) {
+              size_t p = bins.find('+', start);
+              std::string t = (p == std::string::npos)
+                                ? bins.substr(start) : bins.substr(start, p - start);
+              size_t a = t.find_first_not_of(" \t");
+              size_t b = t.find_last_not_of(" \t");
+              if (a != std::string::npos) parts.push_back(t.substr(a, b - a + 1));
+              if (p == std::string::npos) break;
+              start = p + 1;
+            }
+            if (parts.empty()) parts.push_back(bins);
+            int n = parts.size();
+            // step the font down until every line fits the 240px panel
+            esphome::display::BaseFont *cands[3] = {id(big_font), id(big_font_sm), id(mid_font)};
+            int first = (n >= 3) ? 2 : 0;   // three lines only fit at the smallest size
+            esphome::display::BaseFont *f = cands[2];
+            for (int i = first; i < 3; i++) {
+              bool fits = true;
+              for (int j = 0; j < n; j++) {
+                int x1, y1, w, h;
+                it.get_text_bounds(0, 0, parts[j].c_str(), cands[i],
+                                   TextAlign::TOP_LEFT, &x1, &y1, &w, &h);
+                if (w > 232) { fits = false; break; }
+              }
+              if (fits) { f = cands[i]; break; }
+            }
+            // centre the block on y=104 whatever the font ended up being
+            int bx, by, bw, bh;
+            it.get_text_bounds(0, 0, "Ag", f, TextAlign::TOP_LEFT, &bx, &by, &bw, &bh);
+            int gap = bh + 8;
+            int y0 = 104 - ((n - 1) * gap) / 2;
+            for (int i = 0; i < n; i++) {
+              it.print(120, y0 + i * gap, f, id(text_bright), TextAlign::CENTER, parts[i].c_str());
+            }
+            it.print(120, 160, id(small_font), id(text_dim), TextAlign::CENTER, "put the bins out");
+            it.print(120, 212, id(small_font), id(text_dim), TextAlign::CENTER, "hold to mark done");
+          }

@@ -1,0 +1,27 @@
+# Material Design Icons used by smalltv-desk.yaml, as substitutions.
+# Reference one as ${mdi_name} in both the font's glyphs: list and draw calls.
+# To add an icon, look up its codepoint at https://pictogrammers.com/library/mdi/
+# (e.g. F0150 -> "\U000F0150"), add it here AND to the glyphs: list.
+#
+# Keep this file in a subfolder: ESPHome Device Builder treats every top-level
+# .yaml in the esphome folder as a device, so it would show as a permanently
+# offline device.
+mdi_clock_outline: "\U000F0150"
+mdi_flash: "\U000F0241"
+mdi_coffee_outline: "\U000F06CA"
+mdi_calendar_clock: "\U000F00F0"
+mdi_gas_station: "\U000F0298"
+mdi_trash_can_outline: "\U000F0A7A"
+mdi_alert_circle_outline: "\U000F05D6"
+mdi_check_circle_outline: "\U000F05E1"
+mdi_home_thermometer_outline: "\U000F0F55"
+mdi_weather_sunny: "\U000F0599"
+mdi_weather_night: "\U000F0594"
+mdi_weather_partly_cloudy: "\U000F0595"
+mdi_weather_cloudy: "\U000F0590"
+mdi_weather_rainy: "\U000F0597"
+mdi_weather_pouring: "\U000F0596"
+mdi_weather_lightning: "\U000F0593"
+mdi_weather_fog: "\U000F0591"
+mdi_weather_snowy: "\U000F0598"
+mdi_weather_windy: "\U000F059D"

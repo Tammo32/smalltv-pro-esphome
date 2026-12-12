@@ -1,0 +1,4 @@
+# ESPHome build output and your real secrets
+/.esphome/
+secrets.yaml
+*.bin
