@@ -38,6 +38,9 @@ api:
     - script.execute: apply_brightness
   encryption:
     key: !secret smalltv_desk__encryption_key
+  # ESPHome 2026.10+: the device also dials Home Assistant itself, so it
+  # reconnects even if its IP address changes (needs the encryption key).
+  outgoing_connection:
 ota:
   - platform: esphome
     password: !secret smalltv_desk__ota_password

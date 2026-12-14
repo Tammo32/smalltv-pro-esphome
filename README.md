@@ -46,6 +46,7 @@ These all held on the unit this config was built for:
 - **The top button is a touch pad** on GPIO32 (touch channel 9). It read ~1630 at rest and ~1270–1300 when touched, so the threshold is 1450. Check yours with `esp32_touch: setup_mode: true`.
 - **True black:** use 0% for the background colour, because even 4–7% shows as grey on this panel.
 - **Icons:** the Material Design Icons webfont, with glyphs mapped to names in `include/mdi_glyphs.yaml`. Keep includes in a **subfolder**, because ESPHome Device Builder shows any top-level `.yaml` as a device that's permanently offline.
+- **Changing IP addresses:** Home Assistant normally connects to the device at the address it last saw, so a new DHCP address leaves it unavailable. The `api:` block has `outgoing_connection:` (ESPHome 2026.10 or later, Home Assistant 2026.10 or later), which makes the device dial Home Assistant itself. It needs API encryption, and the device must already be added in Home Assistant.
 - **No firmware update entity in HA?** Check whether `update.<device>_firmware` exists but is *disabled by integration*. Enabling it in the entity settings worked here, whereas reloading the integration didn't.
 - Text width: the 44 px bold font fits about 11 characters across the 240 px panel. The Bins page measures each line with `get_text_bounds()` and steps down through the font sizes until everything fits.
 
